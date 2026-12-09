@@ -37,6 +37,7 @@ import javax.xml.transform.TransformerConfigurationException;
 import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.TransformerFactoryConfigurationError;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringReader;
 import java.lang.reflect.Method;
@@ -78,12 +79,14 @@ public class XMLReaderUtils {
         }
     };
 
+    //BE CAREFUL with the return type. Some parsers will silently ignore an unexpected
+    //return type (e.g. a String) and load the external resource themselves: CVE-2025-66516
     private static final XMLResolver IGNORING_STAX_ENTITY_RESOLVER =
             new XMLResolver() {
                 @Override
                 public Object resolveEntity(String publicID, String systemID, String baseURI, String namespace) throws
                         XMLStreamException {
-                    return "";
+                    return new ByteArrayInputStream(new byte[0]);
                 }
             };
 
@@ -230,7 +233,7 @@ public class XMLReaderUtils {
      * If a factory is not explicitly specified, then a default factory
      * instance is created and returned. The default factory instance is
      * configured to be namespace-aware and to apply reasonable security
-     * using the {@link #IGNORING_STAX_ENTITY_RESOLVER}.
+     * precautions.
      *
      * @since Apache Tika 1.13
      * @return StAX input factory
@@ -239,8 +242,14 @@ public class XMLReaderUtils {
         XMLInputFactory factory = XMLInputFactory.newFactory();
 
         tryToSetStaxProperty(factory, XMLInputFactory.IS_NAMESPACE_AWARE, true);
-        tryToSetStaxProperty(factory, XMLInputFactory.IS_VALIDATING, false);
 
+        //try to configure secure processing
+        tryToSetStaxProperty(factory, XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        tryToSetStaxProperty(factory, XMLInputFactory.IS_VALIDATING, false);
+        tryToSetStaxProperty(factory, XMLInputFactory.SUPPORT_DTD, false);
+        tryToSetStaxProperty(factory, XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+
+        //defense in depth
         factory.setXMLResolver(IGNORING_STAX_ENTITY_RESOLVER);
         trySetStaxSecurityManager(factory);
         return factory;
@@ -269,6 +278,14 @@ public class XMLReaderUtils {
     }
 
     private static void tryToSetStaxProperty(XMLInputFactory factory, String key, boolean value) {
+        try {
+            factory.setProperty(key, value);
+        } catch (IllegalArgumentException e) {
+            LOG.log(Level.WARNING, "StAX Feature unsupported: " + key, e);
+        }
+    }
+
+    private static void tryToSetStaxProperty(XMLInputFactory factory, String key, String value) {
         try {
             factory.setProperty(key, value);
         } catch (IllegalArgumentException e) {

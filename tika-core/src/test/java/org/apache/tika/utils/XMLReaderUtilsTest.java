@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.util.Locale;
 
 import javax.xml.namespace.QName;
+import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
@@ -46,7 +47,7 @@ import org.xml.sax.helpers.DefaultHandler;
 /**
  * Tests that the parsers handed out by {@link XMLReaderUtils} limit
  * entity expansions (CVE-2018-11761) and do not load external
- * entities or DTDs (CVE-2018-11796).
+ * entities or DTDs (CVE-2018-11796, and CVE-2025-66516 for StAX).
  */
 public class XMLReaderUtilsTest {
 
@@ -97,6 +98,8 @@ public class XMLReaderUtilsTest {
 
     private static final String EXTERNAL_PARAMETER_ENTITY =
             "<!DOCTYPE kaboom [ <!ENTITY % xxe SYSTEM \"file:///couldnt_possibly_exist\"> %xxe; ]>";
+
+    private static final String SECRET = "tika-xxe-secret-contents";
 
     @After
     public void resetMaxEntityExpansions() {
@@ -172,15 +175,8 @@ public class XMLReaderUtilsTest {
 
         assertNotNull(XMLReaderUtils.getDocumentBuilder().parse(stream(NESTED_IN_CONTENT)));
 
-        XMLStreamReader reader = XMLReaderUtils.getXMLInputFactory()
-                .createXMLStreamReader(stream(NESTED_IN_CONTENT));
-        try {
-            while (reader.hasNext()) {
-                reader.next();
-            }
-        } finally {
-            reader.close();
-        }
+        //StAX does not process DTDs at all, so it never expands the entities (CVE-2025-66516)
+        assertStAXLimit(NESTED_IN_CONTENT);
 
         //the billion laughs still exceed the raised limit
         assertSAXLimit(BOMB_IN_CONTENT);
@@ -216,6 +212,49 @@ public class XMLReaderUtilsTest {
         }
     }
 
+    @Test(timeout = 20000)
+    public void testStAXDoesNotLoadExternalDTDs() throws Exception {
+        //CVE-2025-66516: the JDK's StAX parser ignored the String returned by the
+        //entity resolver and fetched external DTDs and parameter entities itself
+        for (String doctype : new String[]{EXTERNAL_DTD, EXTERNAL_PARAMETER_ENTITY}) {
+            assertEquals("blah", staxText(XML_DECL + doctype + "<kaboom>blah</kaboom>"));
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void testStAXDoesNotResolveExternalEntities() throws Exception {
+        //CVE-2025-66516: XXE via the StAX parser (e.g. the XFA in a PDF)
+        Path secretFile = Files.createTempFile("tika-xxe-", ".txt");
+        Path dtdFile = Files.createTempFile("tika-xxe-", ".dtd");
+        try {
+            Files.write(secretFile, SECRET.getBytes(StandardCharsets.UTF_8));
+            Files.write(dtdFile, ("<!ENTITY xxe SYSTEM \"" + secretFile.toUri() + "\">")
+                    .getBytes(StandardCharsets.UTF_8));
+            String[] doctypes = new String[]{
+                    //external general entity
+                    "<!DOCTYPE kaboom [ <!ENTITY xxe SYSTEM \"" + secretFile.toUri() + "\"> ]>",
+                    //the entity is declared in an external DTD
+                    "<!DOCTYPE kaboom SYSTEM \"" + dtdFile.toUri() + "\">",
+                    //the entity is declared in an external parameter entity
+                    "<!DOCTYPE kaboom [ <!ENTITY % ext SYSTEM \"" + dtdFile.toUri() + "\"> %ext; ]>"
+            };
+            for (String doctype : doctypes) {
+                String xml = XML_DECL + doctype + "<kaboom>blah&xxe;</kaboom>";
+                String text;
+                try {
+                    text = staxText(xml);
+                } catch (XMLStreamException e) {
+                    //without DTD processing the entity is undeclared
+                    text = String.valueOf(e.getMessage());
+                }
+                assertFalse("external entity was resolved: " + doctype, text.contains(SECRET));
+            }
+        } finally {
+            Files.delete(secretFile);
+            Files.delete(dtdFile);
+        }
+    }
+
     private static void assertSAXLimit(String xml) throws Exception {
         try {
             XMLReaderUtils.getSAXParser().parse(stream(xml), new DefaultHandler());
@@ -242,10 +281,36 @@ public class XMLReaderUtilsTest {
             }
             fail("entity expansions should have been limited");
         } catch (XMLStreamException e) {
-            assertEntityExpansionLimit(e);
+            assertEntitiesNotExpanded(e);
         } finally {
             reader.close();
         }
+    }
+
+    //StAX does not process DTDs (CVE-2025-66516), so the entities are undeclared;
+    //a StAX implementation that still reads the DTD must stop at the expansion limit
+    private static void assertEntitiesNotExpanded(Exception e) {
+        String msg = e.getMessage();
+        String lc = msg == null ? "" : msg.toLowerCase(Locale.ROOT);
+        assertTrue("expected an undeclared entity or entity expansion limit error, got: " + msg,
+                lc.contains("entity expansion") || lc.contains("not declared") ||
+                        lc.contains("undeclared"));
+    }
+
+    private static String staxText(String xml) throws XMLStreamException {
+        StringBuilder text = new StringBuilder();
+        XMLStreamReader reader = XMLReaderUtils.getXMLInputFactory().createXMLStreamReader(stream(xml));
+        try {
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA) {
+                    text.append(reader.getText());
+                }
+            }
+        } finally {
+            reader.close();
+        }
+        return text.toString();
     }
 
     private static void assertEntityExpansionLimit(Exception e) {

@@ -24,7 +24,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +40,11 @@ import java.util.Set;
 import org.apache.commons.io.IOUtils;
 import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
+import org.apache.pdfbox.cos.COSStream;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
+import org.apache.pdfbox.pdmodel.interactive.form.PDXFAResource;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.tika.Tika;
 import org.apache.tika.TikaTest;
@@ -62,6 +73,8 @@ import org.apache.tika.parser.ocr.TesseractOCRParser;
 import org.apache.tika.sax.BasicContentHandlerFactory;
 import org.apache.tika.sax.BodyContentHandler;
 import org.apache.tika.sax.ContentHandlerDecorator;
+import org.apache.tika.sax.ToXMLContentHandler;
+import org.apache.tika.utils.ExceptionUtils;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -1123,6 +1136,101 @@ public class PDFParserTest extends TikaTest {
         assertContains("</xfa_content></body></html>", xml);
 
         assertNotContained("Mount Rushmore National Memorial", xml);
+    }
+
+    @Test
+    public void testXFAExternalEntities() throws Exception {
+        //CVE-2025-66516: XXE via the XFA in a PDF
+        String secret = "tika-xfa-xxe-secret-contents";
+        String visible = "visible xfa text";
+        String defaultStaxFactory = System.getProperty(STAX_FACTORY_KEY);
+        Path secretFile = Files.createTempFile("tika-xfa-xxe-", ".txt");
+        Path dtdFile = Files.createTempFile("tika-xfa-xxe-", ".dtd");
+        try {
+            Files.write(secretFile, secret.getBytes(StandardCharsets.UTF_8));
+            Files.write(dtdFile, ("<!ENTITY xxe SYSTEM \"" + secretFile.toUri() + "\">")
+                    .getBytes(StandardCharsets.UTF_8));
+            String[] doctypes = new String[]{
+                    //external general entity
+                    "<!DOCTYPE xdp:xdp [ <!ENTITY xxe SYSTEM \"" + secretFile.toUri() + "\"> ]>",
+                    //the entity is declared in an external parameter entity
+                    "<!DOCTYPE xdp:xdp [ <!ENTITY % ext SYSTEM \"" + dtdFile.toUri() + "\"> %ext; ]>"
+            };
+            //the StAX implementation on the classpath, and the JDK's own
+            for (String staxFactory : new String[]{defaultStaxFactory, JDK_STAX_FACTORY}) {
+                setStaxFactory(staxFactory);
+                for (boolean xfaOnly : new boolean[]{true, false}) {
+                    //sanity check: the XFA's text is extracted
+                    assertContains(visible, parseXFA(buildXFAPDF("", visible), xfaOnly));
+                    for (String doctype : doctypes) {
+                        String content = parseXFA(buildXFAPDF(doctype, visible + " &xxe;"), xfaOnly);
+                        assertNotContained(secret, content);
+                    }
+                }
+            }
+        } finally {
+            setStaxFactory(defaultStaxFactory);
+            Files.delete(secretFile);
+            Files.delete(dtdFile);
+        }
+    }
+
+    private static final String STAX_FACTORY_KEY = "javax.xml.stream.XMLInputFactory";
+
+    private static final String JDK_STAX_FACTORY = "com.sun.xml.internal.stream.XMLInputFactoryImpl";
+
+    private static void setStaxFactory(String className) {
+        if (className == null) {
+            System.clearProperty(STAX_FACTORY_KEY);
+        } else {
+            System.setProperty(STAX_FACTORY_KEY, className);
+        }
+    }
+
+    private static byte[] buildXFAPDF(String doctype, String text) throws IOException {
+        String xfa = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + doctype +
+                "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">" +
+                "<template xmlns=\"http://www.xfa.org/schema/xfa-template/2.8/\">" +
+                "<subform name=\"form1\"><draw name=\"caption\"><value><text>" + text +
+                "</text></value></draw></subform></template></xdp:xdp>";
+        try (PDDocument pdf = new PDDocument()) {
+            pdf.addPage(new PDPage());
+            PDAcroForm acroForm = new PDAcroForm(pdf);
+            COSStream xfaStream = pdf.getDocument().createCOSStream();
+            try (OutputStream os = xfaStream.createOutputStream()) {
+                os.write(xfa.getBytes(StandardCharsets.UTF_8));
+            }
+            acroForm.setXFA(new PDXFAResource(xfaStream));
+            pdf.getDocumentCatalog().setAcroForm(acroForm);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            pdf.save(bos);
+            return bos.toByteArray();
+        }
+    }
+
+    //returns the content, metadata and any exception thrown by the parse
+    private static String parseXFA(byte[] pdf, boolean xfaOnly) throws Exception {
+        PDFParserConfig config = new PDFParserConfig();
+        config.setIfXFAExtractOnlyXFA(xfaOnly);
+        ParseContext context = new ParseContext();
+        context.set(PDFParserConfig.class, config);
+        Metadata metadata = new Metadata();
+        ToXMLContentHandler handler = new ToXMLContentHandler();
+        StringBuilder sb = new StringBuilder();
+        try (InputStream is = TikaInputStream.get(pdf)) {
+            new PDFParser().parse(is, handler, metadata, context);
+        } catch (TikaException | RuntimeException e) {
+            //without DTD processing, the reference to the undeclared entity
+            //is a parse error in the XFA
+            sb.append(ExceptionUtils.getStackTrace(e));
+        }
+        sb.append(handler.toString());
+        for (String name : metadata.names()) {
+            for (String value : metadata.getValues(name)) {
+                sb.append(' ').append(value);
+            }
+        }
+        return sb.toString();
     }
 
     @Test
