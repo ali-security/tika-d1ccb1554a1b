@@ -1,0 +1,229 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.tika.utils;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
+import javax.xml.namespace.QName;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamReader;
+
+import org.apache.tika.detect.XmlRootExtractor;
+import org.junit.After;
+import org.junit.Test;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.XMLReader;
+import org.xml.sax.helpers.DefaultHandler;
+
+/**
+ * Tests that the parsers handed out by {@link XMLReaderUtils} limit
+ * entity expansions (CVE-2018-11761).
+ */
+public class XMLReaderUtilsTest {
+
+    private static final String XML_DECL = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+
+    //"billion laughs": 10^18 expansions if nothing stops the parser
+    private static final String ENTITY_EXPANSION_BOMB =
+            "<!DOCTYPE kaboom [ " +
+                    "<!ENTITY a \"1234567890\" > " +
+                    "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\" >" +
+                    "<!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\" > " +
+                    "<!ENTITY d \"&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;\" > " +
+                    "<!ENTITY e \"&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;\" > " +
+                    "<!ENTITY f \"&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;\" > " +
+                    "<!ENTITY g \"&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;\" > " +
+                    "<!ENTITY h \"&g;&g;&g;&g;&g;&g;&g;&g;&g;&g;\" > " +
+                    "<!ENTITY i \"&h;&h;&h;&h;&h;&h;&h;&h;&h;&h;\" > " +
+                    "<!ENTITY j \"&i;&i;&i;&i;&i;&i;&i;&i;&i;&i;\" > " +
+                    "<!ENTITY k \"&j;&j;&j;&j;&j;&j;&j;&j;&j;&j;\" > " +
+                    "<!ENTITY l \"&k;&k;&k;&k;&k;&k;&k;&k;&k;&k;\" > " +
+                    "<!ENTITY m \"&l;&l;&l;&l;&l;&l;&l;&l;&l;&l;\" > " +
+                    "<!ENTITY n \"&m;&m;&m;&m;&m;&m;&m;&m;&m;&m;\" > " +
+                    "<!ENTITY o \"&n;&n;&n;&n;&n;&n;&n;&n;&n;&n;\" > " +
+                    "<!ENTITY p \"&o;&o;&o;&o;&o;&o;&o;&o;&o;&o;\" > " +
+                    "<!ENTITY q \"&p;&p;&p;&p;&p;&p;&p;&p;&p;&p;\" > " +
+                    "<!ENTITY r \"&q;&q;&q;&q;&q;&q;&q;&q;&q;&q;\" > " +
+                    "<!ENTITY s \"&r;&r;&r;&r;&r;&r;&r;&r;&r;&r;\" > " +
+                    "]> ";
+
+    //111 entity expansions producing 1000 characters: well within the
+    //JDK (64000) and Xerces (100000) defaults, but above Tika's limit
+    private static final String NESTED_ENTITIES =
+            "<!DOCTYPE kaboom [ " +
+                    "<!ENTITY a \"1234567890\" > " +
+                    "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\" >" +
+                    "<!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\" > " +
+                    "]> ";
+
+    private static final String BOMB_IN_CONTENT =
+            XML_DECL + ENTITY_EXPANSION_BOMB + "<kaboom>&s;</kaboom>";
+
+    private static final String NESTED_IN_CONTENT =
+            XML_DECL + NESTED_ENTITIES + "<kaboom>&c;</kaboom>";
+
+    @After
+    public void resetMaxEntityExpansions() {
+        XMLReaderUtils.setMaxEntityExpansions(20);
+    }
+
+    @Test(timeout = 20000)
+    public void testSAXParserEntityExpansionBomb() throws Exception {
+        assertSAXLimit(BOMB_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testSAXParserLimitsEntityExpansions() throws Exception {
+        assertSAXLimit(NESTED_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testXMLReaderLimitsEntityExpansions() throws Exception {
+        for (String xml : new String[]{BOMB_IN_CONTENT, NESTED_IN_CONTENT}) {
+            XMLReader reader = XMLReaderUtils.getXMLReader();
+            reader.setContentHandler(new DefaultHandler());
+            try {
+                reader.parse(new InputSource(stream(xml)));
+                fail("entity expansions should have been limited");
+            } catch (SAXException e) {
+                assertEntityExpansionLimit(e);
+            }
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void testDocumentBuilderEntityExpansionBomb() throws Exception {
+        assertDOMLimit(BOMB_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testDocumentBuilderLimitsEntityExpansions() throws Exception {
+        assertDOMLimit(NESTED_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testStAXEntityExpansionBomb() throws Exception {
+        assertStAXLimit(BOMB_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testStAXLimitsEntityExpansions() throws Exception {
+        assertStAXLimit(NESTED_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testRootExtractorLimitsEntityExpansions() throws Exception {
+        XmlRootExtractor extractor = new XmlRootExtractor();
+        //sanity check: the root of a document without expansions is found
+        assertEquals(new QName("", "kaboom"), extractor.extractRootElement(
+                (XML_DECL + "<kaboom attr=\"x\"/>").getBytes(StandardCharsets.UTF_8)));
+        //entity references in the root's attributes are expanded before the root is reported
+        assertNull(extractor.extractRootElement(
+                (XML_DECL + ENTITY_EXPANSION_BOMB + "<kaboom attr=\"&s;\"/>")
+                        .getBytes(StandardCharsets.UTF_8)));
+        assertNull(extractor.extractRootElement(
+                (XML_DECL + NESTED_ENTITIES + "<kaboom attr=\"&c;\"/>")
+                        .getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test(timeout = 20000)
+    public void testSetMaxEntityExpansions() throws Exception {
+        XMLReaderUtils.setMaxEntityExpansions(1000);
+
+        CharCountingHandler handler = new CharCountingHandler();
+        XMLReaderUtils.getSAXParser().parse(stream(NESTED_IN_CONTENT), handler);
+        assertEquals(1000, handler.count);
+
+        assertNotNull(XMLReaderUtils.getDocumentBuilder().parse(stream(NESTED_IN_CONTENT)));
+
+        XMLStreamReader reader = XMLReaderUtils.getXMLInputFactory()
+                .createXMLStreamReader(stream(NESTED_IN_CONTENT));
+        try {
+            while (reader.hasNext()) {
+                reader.next();
+            }
+        } finally {
+            reader.close();
+        }
+
+        //the billion laughs still exceed the raised limit
+        assertSAXLimit(BOMB_IN_CONTENT);
+        assertDOMLimit(BOMB_IN_CONTENT);
+        assertStAXLimit(BOMB_IN_CONTENT);
+    }
+
+    private static void assertSAXLimit(String xml) throws Exception {
+        try {
+            XMLReaderUtils.getSAXParser().parse(stream(xml), new DefaultHandler());
+            fail("entity expansions should have been limited");
+        } catch (SAXException e) {
+            assertEntityExpansionLimit(e);
+        }
+    }
+
+    private static void assertDOMLimit(String xml) throws Exception {
+        try {
+            XMLReaderUtils.getDocumentBuilder().parse(stream(xml));
+            fail("entity expansions should have been limited");
+        } catch (SAXException e) {
+            assertEntityExpansionLimit(e);
+        }
+    }
+
+    private static void assertStAXLimit(String xml) throws Exception {
+        XMLStreamReader reader = XMLReaderUtils.getXMLInputFactory().createXMLStreamReader(stream(xml));
+        try {
+            while (reader.hasNext()) {
+                reader.next();
+            }
+            fail("entity expansions should have been limited");
+        } catch (XMLStreamException e) {
+            assertEntityExpansionLimit(e);
+        } finally {
+            reader.close();
+        }
+    }
+
+    private static void assertEntityExpansionLimit(Exception e) {
+        String msg = e.getMessage();
+        assertTrue("expected an entity expansion limit error, got: " + msg,
+                msg != null && msg.toLowerCase(Locale.ROOT).contains("entity expansion"));
+    }
+
+    private static InputStream stream(String xml) {
+        return new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static class CharCountingHandler extends DefaultHandler {
+        private int count = 0;
+
+        @Override
+        public void characters(char[] ch, int start, int length) {
+            count += length;
+        }
+    }
+}
