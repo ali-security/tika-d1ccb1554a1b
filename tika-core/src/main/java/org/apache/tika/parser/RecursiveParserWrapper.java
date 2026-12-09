@@ -26,13 +26,17 @@ import java.util.Set;
 
 import org.apache.tika.exception.TikaException;
 import org.apache.tika.io.FilenameUtils;
+import org.apache.tika.io.TemporaryResources;
+import org.apache.tika.io.TikaInputStream;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.metadata.Property;
 import org.apache.tika.metadata.TikaCoreProperties;
 import org.apache.tika.metadata.TikaMetadataKeys;
 import org.apache.tika.mime.MediaType;
 import org.apache.tika.sax.ContentHandlerFactory;
+import org.apache.tika.sax.SecureContentHandler;
 import org.apache.tika.utils.ExceptionUtils;
+import org.xml.sax.Attributes;
 import org.xml.sax.ContentHandler;
 import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
@@ -155,8 +159,13 @@ public class RecursiveParserWrapper extends ParserDecorator {
         context.set(Parser.class, decorator);
         ContentHandler localHandler = contentHandlerFactory.getNewContentHandler();
         long started = new Date().getTime();
+        TemporaryResources tmp = new TemporaryResources();
         try {
-            wrappedParser.parse(stream, localHandler, metadata, context);
+            TikaInputStream tis = TikaInputStream.get(stream, tmp);
+            RecursivelySecureContentHandler secureContentHandler =
+                    new RecursivelySecureContentHandler(localHandler, tis);
+            context.set(RecursivelySecureContentHandler.class, secureContentHandler);
+            wrappedParser.parse(tis, secureContentHandler, metadata, context);
         } catch (SAXException e) {
             boolean wlr = isWriteLimitReached(e);
             if (wlr == false) {
@@ -164,6 +173,7 @@ public class RecursiveParserWrapper extends ParserDecorator {
             }
             metadata.set(WRITE_LIMIT_REACHED, "true");
         } finally {
+            tmp.dispose();
             long elapsedMillis = new Date().getTime() - started;
             metadata.set(PARSE_TIME_MILLIS, Long.toString(elapsedMillis));
             addContent(localHandler, metadata);
@@ -314,8 +324,14 @@ public class RecursiveParserWrapper extends ParserDecorator {
             Parser preContextParser = context.get(Parser.class);
             context.set(Parser.class, new EmbeddedParserDecorator(objectLocation));
             long started = new Date().getTime();
+            RecursivelySecureContentHandler secureContentHandler =
+                    context.get(RecursivelySecureContentHandler.class);
+            //store the handler that was used before this parse
+            //so that you can return it back to its state at the end of this parse
+            ContentHandler preContextHandler = secureContentHandler.handler;
+            secureContentHandler.updateContentHandler(localHandler);
             try {
-                super.parse(stream, localHandler, metadata, context);
+                super.parse(stream, secureContentHandler, metadata, context);
             } catch (SAXException e) {
                 boolean wlr = isWriteLimitReached(e);
                 if (wlr == true) {
@@ -337,6 +353,7 @@ public class RecursiveParserWrapper extends ParserDecorator {
                 }
             } finally {
                 context.set(Parser.class, preContextParser);
+                secureContentHandler.updateContentHandler(preContextHandler);
                 long elapsedMillis = new Date().getTime() - started;
                 metadata.set(PARSE_TIME_MILLIS, Long.toString(elapsedMillis));
             }
@@ -351,8 +368,48 @@ public class RecursiveParserWrapper extends ParserDecorator {
             }
             addContent(localHandler, metadata);
             metadatas.add(deepCopy(metadata));
-        }        
+        }
     }
 
+    private class RecursivelySecureContentHandler
+            extends SecureContentHandler {
+        private ContentHandler handler;
+        public RecursivelySecureContentHandler(ContentHandler handler, TikaInputStream stream) {
+            super(handler, stream);
+            this.handler = handler;
+        }
+
+        public void updateContentHandler(ContentHandler handler) {
+            setContentHandler(handler);
+            this.handler = handler;
+        }
+
+        /**
+         *  Bypass the SecureContentHandler...
+         *
+         *  This handler only looks at zip bomb via zip expansion.
+         *  Users should be protected within entries against nested
+         *  nested xml entities.  We don't want to carry
+         *  those stats _across_ entries.
+         *
+         * @param uri
+         * @param localName
+         * @param name
+         * @param atts
+         * @throws SAXException
+         */
+        @Override
+        public void startElement(
+                String uri, String localName, String name, Attributes atts)
+                throws SAXException {
+            this.handler.startElement(uri, localName, name, atts);
+        }
+
+        @Override
+        public void endElement(
+                String uri, String localName, String name) throws SAXException {
+            this.handler.endElement(uri, localName, name);
+        }
+    }
 
 }

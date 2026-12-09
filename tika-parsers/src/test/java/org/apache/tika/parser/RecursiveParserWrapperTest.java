@@ -23,19 +23,28 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.tika.exception.TikaException;
+import org.apache.tika.io.ClosedInputStream;
+import org.apache.tika.io.ProxyInputStream;
 import org.apache.tika.io.TikaInputStream;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.metadata.TikaMetadataKeys;
 import org.apache.tika.parser.utils.CommonsDigester;
 import org.apache.tika.sax.BasicContentHandlerFactory;
 import org.apache.tika.sax.ContentHandlerFactory;
+import org.apache.tika.utils.ExceptionUtils;
 import org.junit.Test;
 import org.xml.sax.helpers.DefaultHandler;
 
@@ -278,6 +287,125 @@ public class RecursiveParserWrapperTest {
         assertEquals("a869bf6432ebd14e19fc79416274e0c9", list.get(7).get(md5Key));
     }
 
+    @Test
+    public void testStreamNotClosed() throws Exception {
+        //TIKA-2974
+        ParseContext context = new ParseContext();
+        Parser wrapped = new AutoDetectParser();
+        Metadata metadata = new Metadata();
+        String path = "/test-documents/test_recursive_embedded.docx";
+        ContentHandlerFactory contentHandlerFactory =
+                new BasicContentHandlerFactory(BasicContentHandlerFactory.HANDLER_TYPE.TEXT, -1);
+        RecursiveParserWrapper wrapper = new RecursiveParserWrapper(wrapped, contentHandlerFactory, true);
+
+        CloseCountingInputStream stream = null;
+        try {
+            stream = new CloseCountingInputStream(RecursiveParserWrapperTest.class.getResourceAsStream(path));
+            wrapper.parse(stream, new DefaultHandler(), metadata, context);
+            assertEquals(0, stream.counter);
+        } finally {
+            IOUtils.closeQuietly(stream);
+        }
+
+    }
+
+    @Test
+    public void testZipBombInEmbeddedEntry() throws Exception {
+        //CVE-2019-10088: a single, highly compressed zip entry must not
+        //bypass zip bomb detection just because the wrapper hands each
+        //embedded document a fresh content handler
+        int bombChars = 20000000;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        ZipOutputStream zos = new ZipOutputStream(bos);
+        writeRepeatedEntry(zos, "bomb.txt", bombChars);
+        zos.close();
+
+        assertZipBombPrevented(bos.toByteArray(), bombChars);
+    }
+
+    @Test
+    public void testZipBombAcrossEmbeddedEntries() throws Exception {
+        //CVE-2019-10088: many moderately sized, highly compressed entries
+        //must be counted together against the size of the container
+        int entries = 30;
+        int charsPerEntry = 1000000;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        ZipOutputStream zos = new ZipOutputStream(bos);
+        for (int i = 0; i < entries; i++) {
+            writeRepeatedEntry(zos, "entry" + i + ".txt", charsPerEntry);
+        }
+        zos.close();
+
+        assertZipBombPrevented(bos.toByteArray(), (long) entries * charsPerEntry);
+    }
+
+    @Test
+    public void testZipBombInNestedZip() throws Exception {
+        //CVE-2019-10088: a zip bomb hidden inside an embedded zip must be
+        //measured against the outer container's bytes
+        int bombChars = 20000000;
+        ByteArrayOutputStream inner = new ByteArrayOutputStream();
+        ZipOutputStream innerZos = new ZipOutputStream(inner);
+        writeRepeatedEntry(innerZos, "bomb.txt", bombChars);
+        innerZos.close();
+
+        ByteArrayOutputStream outer = new ByteArrayOutputStream();
+        ZipOutputStream outerZos = new ZipOutputStream(outer);
+        outerZos.putNextEntry(new ZipEntry("inner.zip"));
+        outerZos.write(inner.toByteArray());
+        outerZos.closeEntry();
+        outerZos.close();
+
+        assertZipBombPrevented(outer.toByteArray(), bombChars);
+    }
+
+    private void assertZipBombPrevented(byte[] zip, long expandedChars) throws Exception {
+        Parser wrapped = new AutoDetectParser();
+        RecursiveParserWrapper wrapper = new RecursiveParserWrapper(wrapped,
+                new BasicContentHandlerFactory(BasicContentHandlerFactory.HANDLER_TYPE.TEXT, -1));
+        boolean detected = false;
+        InputStream stream = new ByteArrayInputStream(zip);
+        try {
+            wrapper.parse(stream, new DefaultHandler(), new Metadata(), new ParseContext());
+        } catch (Exception e) {
+            if (!ExceptionUtils.getStackTrace(e).contains("Suspected zip bomb")) {
+                throw e;
+            }
+            detected = true;
+        } finally {
+            IOUtils.closeQuietly(stream);
+        }
+
+        long totalContent = 0;
+        for (Metadata m : wrapper.getMetadata()) {
+            String content = m.get(RecursiveParserWrapper.TIKA_CONTENT);
+            if (content != null) {
+                totalContent += content.length();
+            }
+            String embeddedException = m.get(RecursiveParserWrapper.EMBEDDED_EXCEPTION);
+            if (embeddedException != null && embeddedException.contains("Suspected zip bomb")) {
+                detected = true;
+            }
+        }
+        assertTrue("zip bomb should have been detected", detected);
+        assertTrue("extracted content should be bounded, but was " + totalContent + " characters",
+                totalContent < expandedChars / 2);
+    }
+
+    private static void writeRepeatedEntry(ZipOutputStream zos, String name, int numChars)
+            throws IOException {
+        zos.putNextEntry(new ZipEntry(name));
+        byte[] chunk = new byte[8192];
+        Arrays.fill(chunk, (byte) 'a');
+        int remaining = numChars;
+        while (remaining > 0) {
+            int len = Math.min(remaining, chunk.length);
+            zos.write(chunk, 0, len);
+            remaining -= len;
+        }
+        zos.closeEntry();
+    }
+
     private List<Metadata> getMetadata(Metadata metadata, ContentHandlerFactory contentHandlerFactory,
                                        boolean catchEmbeddedExceptions,
                                        DigestingParser.Digester digester) throws Exception {
@@ -308,5 +436,24 @@ public class RecursiveParserWrapperTest {
     private List<Metadata> getMetadata(Metadata metadata, ContentHandlerFactory contentHandlerFactory)
             throws Exception {
         return getMetadata(metadata, contentHandlerFactory, true, null);
+    }
+
+    private static class CloseCountingInputStream extends ProxyInputStream {
+        int counter = 0;
+
+        public CloseCountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        /**
+         * Replaces the underlying input stream with a {@link ClosedInputStream}
+         * sentinel. The original input stream will remain open, but this proxy
+         * will appear closed.
+         */
+        @Override
+        public void close() throws IOException {
+            in.close();
+            counter++;
+        }
     }
 }
