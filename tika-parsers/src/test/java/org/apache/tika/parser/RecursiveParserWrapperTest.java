@@ -40,6 +40,7 @@ import org.apache.tika.io.ClosedInputStream;
 import org.apache.tika.io.ProxyInputStream;
 import org.apache.tika.io.TikaInputStream;
 import org.apache.tika.metadata.Metadata;
+import org.apache.tika.metadata.TikaCoreProperties;
 import org.apache.tika.metadata.TikaMetadataKeys;
 import org.apache.tika.parser.utils.CommonsDigester;
 import org.apache.tika.sax.BasicContentHandlerFactory;
@@ -357,6 +358,81 @@ public class RecursiveParserWrapperTest {
         outerZos.close();
 
         assertZipBombPrevented(outer.toByteArray(), bombChars);
+    }
+
+    @Test
+    public void testMaxEmbeddedDepthOnQuines() throws Exception {
+        //CVE-2019-10094: files that decompress/unpack to themselves must
+        //stop at the maximum embedded depth instead of recursing until
+        //the stack overflows
+        for (String quine : new String[]{"quine.gz", "droste.zip"}) {
+            Metadata metadata = new Metadata();
+            metadata.set(Metadata.RESOURCE_NAME_KEY, quine);
+            List<Metadata> metadataList = getMetadata(metadata,
+                    new BasicContentHandlerFactory(BasicContentHandlerFactory.HANDLER_TYPE.TEXT, -1),
+                    true, null);
+            assertEmbeddedDepthBounded(quine, metadataList);
+            boolean maxDepthReached = false;
+            for (Metadata m : metadataList) {
+                String trace = m.get(RecursiveParserWrapper.EMBEDDED_EXCEPTION);
+                if (trace != null && trace.contains("Max embedded depth reached")) {
+                    maxDepthReached = true;
+                }
+            }
+            assertTrue(quine + " should have hit the max embedded depth", maxDepthReached);
+        }
+    }
+
+    @Test
+    public void testMaxEmbeddedDepthOnQuinesNoCatch() throws Exception {
+        //CVE-2019-10094: the maximum embedded depth must also stop the
+        //recursion when embedded exceptions are not caught by the wrapper
+        for (String quine : new String[]{"quine.gz", "droste.zip"}) {
+            Metadata metadata = new Metadata();
+            metadata.set(Metadata.RESOURCE_NAME_KEY, quine);
+            List<Metadata> metadataList = getMetadata(metadata,
+                    new BasicContentHandlerFactory(BasicContentHandlerFactory.HANDLER_TYPE.TEXT, -1),
+                    false, null);
+            assertEmbeddedDepthBounded(quine, metadataList);
+        }
+    }
+
+    private static void assertEmbeddedDepthBounded(String quine, List<Metadata> metadataList) {
+        int maxDepth = 0;
+        for (Metadata m : metadataList) {
+            String path = m.get(RecursiveParserWrapper.EMBEDDED_RESOURCE_PATH);
+            if (path != null) {
+                int depth = path.length() - path.replace("/", "").length();
+                maxDepth = Math.max(maxDepth, depth);
+            }
+        }
+        assertTrue(quine + " should have been parsed recursively", maxDepth > 0);
+        assertTrue(quine + " should stop at the max embedded depth, but reached depth "
+                + maxDepth, maxDepth < 100);
+    }
+
+    @Test
+    public void testMassiveEmbedded() throws Exception {
+        //CVE-2019-10094: many sibling embedded documents are not nested,
+        //so they must all be parsed despite the maximum embedded depth
+        Metadata metadata = new Metadata();
+        metadata.set(Metadata.RESOURCE_NAME_KEY, "mock/massive_embedded.xml");
+        List<Metadata> metadataList = getMetadata(metadata,
+                new BasicContentHandlerFactory(BasicContentHandlerFactory.HANDLER_TYPE.TEXT, 20000),
+                false, null);
+        assertEquals(111, metadataList.size());
+        Metadata m0 = metadataList.get(0);
+        assertEquals("Nikolai Lobachevsky", m0.get(TikaCoreProperties.CREATOR));
+        assertContains("main_content", m0.get(RecursiveParserWrapper.TIKA_CONTENT));
+
+        for (int i = 1; i <= 110; i++) {
+            assertContains("embed" + i + ".xml", m0.get(RecursiveParserWrapper.TIKA_CONTENT));
+
+            Metadata m1 = metadataList.get(i);
+            assertEquals("embeddedAuthor", m1.get(TikaCoreProperties.CREATOR));
+            assertContains("some_embedded_content", m1.get(RecursiveParserWrapper.TIKA_CONTENT));
+            assertEquals("/embed" + i + ".xml", m1.get(RecursiveParserWrapper.EMBEDDED_RESOURCE_PATH));
+        }
     }
 
     private void assertZipBombPrevented(byte[] zip, long expandedChars) throws Exception {

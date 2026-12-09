@@ -94,6 +94,8 @@ public class RecursiveParserWrapper extends ParserDecorator {
     //move this to TikaCoreProperties?
     public final static Property EMBEDDED_RESOURCE_PATH = 
                 Property.internalText(TikaCoreProperties.TIKA_META_PREFIX+"embedded_resource_path");
+
+    private static final int MAX_DEPTH = 100;
  
     private final Parser wrappedParser;
     private final ContentHandlerFactory contentHandlerFactory;
@@ -105,6 +107,7 @@ public class RecursiveParserWrapper extends ParserDecorator {
     private int unknownCount = 0;   
     private int maxEmbeddedResources = -1;
     private boolean hitMaxEmbeddedResources = false;
+    private int embeddedDepth = 0;
 
     /**
      * Initialize the wrapper with {@link #catchEmbeddedExceptions} set
@@ -320,6 +323,12 @@ public class RecursiveParserWrapper extends ParserDecorator {
             //ignore the content handler that is passed in
             //and get a fresh handler
             ContentHandler localHandler = contentHandlerFactory.getNewContentHandler();
+
+            //stop descending into documents that keep embedding themselves
+            //(e.g. zip or gzip quines) before the recursion overflows the stack
+            if (embeddedDepth + 1 >= MAX_DEPTH) {
+                throw new SAXException("Max embedded depth reached: " + (embeddedDepth + 1));
+            }
             
             Parser preContextParser = context.get(Parser.class);
             context.set(Parser.class, new EmbeddedParserDecorator(objectLocation));
@@ -330,6 +339,7 @@ public class RecursiveParserWrapper extends ParserDecorator {
             //so that you can return it back to its state at the end of this parse
             ContentHandler preContextHandler = secureContentHandler.handler;
             secureContentHandler.updateContentHandler(localHandler);
+            embeddedDepth++;
             try {
                 super.parse(stream, secureContentHandler, metadata, context);
             } catch (SAXException e) {
@@ -352,6 +362,7 @@ public class RecursiveParserWrapper extends ParserDecorator {
                     throw e;
                 }
             } finally {
+                embeddedDepth--;
                 context.set(Parser.class, preContextParser);
                 secureContentHandler.updateContentHandler(preContextHandler);
                 long elapsedMillis = new Date().getTime() - started;
