@@ -18,19 +18,29 @@ package org.apache.tika;
 
 import org.apache.tika.exception.TikaException;
 import org.apache.tika.parser.AutoDetectParser;
+import org.apache.tika.parser.ParseContext;
 import org.apache.tika.parser.Parser;
+import org.apache.tika.utils.XMLReaderUtils;
 import org.junit.Test;
 import org.xml.sax.SAXParseException;
 
+import javax.xml.XMLConstants;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * Tests to confirm defenses against entity expansion attacks.
  */
 public class TestXMLEntityExpansion extends XMLTestBase {
+
+    //number of times each attack is parsed, to make sure that the
+    //entity expansion limit holds for every parse, not only the first one
+    private static final int NUM_PARSES = 20;
 
     private static final byte[] ENTITY_EXPANSION_BOMB = new String(
             "<!DOCTYPE kaboom [ " +
@@ -77,7 +87,7 @@ public class TestXMLEntityExpansion extends XMLTestBase {
             @Override
             public void run() {
                 try {
-                    parse("injected", new ByteArrayInputStream(injected), new XMLTestBase.VulnerableSAXParser());
+                    parse("injected", new ByteArrayInputStream(injected), new XMLTestBase.VulnerableSAXParser(), new ParseContext());
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -90,24 +100,74 @@ public class TestXMLEntityExpansion extends XMLTestBase {
 
     }
 
-    @Test(timeout = 20000)//
+    @Test(timeout = 30000)//
     public void testProtectedXML() throws Exception {
         byte[] bytes = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document>blah</document>".getBytes(StandardCharsets.UTF_8);
         byte[] injected = injectXML(bytes, ENTITY_EXPANSION_BOMB);
-        test("injected", injected, new AutoDetectParser());
+        Parser p = new AutoDetectParser();
+        ParseContext context = new ParseContext();
+        for (int i = 0; i < NUM_PARSES; i++) {
+            test("default", injected, p, context);
+        }
+        context.set(SAXParserFactory.class, XMLReaderUtils.getSAXParserFactory());
+        for (int i = 0; i < NUM_PARSES; i++) {
+            test("default sax", injected, p, context);
+        }
+        String provider =
+                "com.sun.org.apache.xerces.internal.jaxp.SAXParserFactoryImpl";
+        // create a new SAXParserFactory
+        SAXParserFactory factory = null;
+        try {
+            factory = SAXParserFactory.newInstance(provider, null);
+        } catch (Exception e) {
+            return;
+        }
+        factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        context.set(SAXParserFactory.class, factory);
+        for (int i = 0; i < NUM_PARSES; i++) {
+            test("built-in SAX", injected, p, context);
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testProtectedXMLReusedSAXParser() throws Exception {
+        //a SAXParser handed out by XMLReaderUtils and reused for many parses
+        //must keep its entity expansion limit for every one of them
+        byte[] bytes = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document>blah</document>".getBytes(StandardCharsets.UTF_8);
+        byte[] injected = injectXML(bytes, ENTITY_EXPANSION_BOMB);
+        Parser p = new AutoDetectParser();
+        ParseContext context = new ParseContext();
+        context.set(SAXParser.class, XMLReaderUtils.getSAXParser());
+        for (int i = 0; i < NUM_PARSES; i++) {
+            test("reused sax", injected, p, context);
+        }
+    }
+
+    @Test
+    public void testDOM() throws Exception {
+        byte[] bytes = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document>blah</document>".getBytes(StandardCharsets.UTF_8);
+        byte[] injected = injectXML(bytes, ENTITY_EXPANSION_BOMB);
+        for (int i = 0; i < NUM_PARSES * 3; i++) {
+            try {
+                XMLReaderUtils.getDocumentBuilder().parse(new ByteArrayInputStream(injected));
+                fail("should never parse!");
+            } catch (SAXParseException e) {
+                assertTrue(e.getMessage() != null && e.getMessage().contains("entity expansions"));
+            }
+        }
     }
 
     @Test(timeout = 20000)
     public void testProtectedXMLNestedEntities() throws Exception {
         byte[] bytes = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document>blah</document>".getBytes(StandardCharsets.UTF_8);
         byte[] injected = injectXML(bytes, NESTED_ENTITIES);
-        test("injected", injected, new AutoDetectParser());
+        test("injected", injected, new AutoDetectParser(), new ParseContext());
     }
 
-    private static void test(String testFileName, byte[] bytes, Parser parser) throws Exception {
+    private static void test(String testFileName, byte[] bytes, Parser parser, ParseContext context) throws Exception {
         boolean ex = false;
         try {
-            parse(testFileName, new ByteArrayInputStream(bytes), parser);
+            parse(testFileName, new ByteArrayInputStream(bytes), parser, context);
         } catch (SAXParseException e) {
             if (e.getMessage() == null ||
                     ! e.getMessage().contains("entity expansions")) {

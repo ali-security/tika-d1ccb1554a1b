@@ -17,6 +17,7 @@
 package org.apache.tika.utils;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -25,6 +26,8 @@ import static org.junit.Assert.fail;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Locale;
 
 import javax.xml.namespace.QName;
@@ -32,6 +35,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
 import org.apache.tika.detect.XmlRootExtractor;
+import org.apache.tika.sax.ToTextContentHandler;
 import org.junit.After;
 import org.junit.Test;
 import org.xml.sax.InputSource;
@@ -41,7 +45,8 @@ import org.xml.sax.helpers.DefaultHandler;
 
 /**
  * Tests that the parsers handed out by {@link XMLReaderUtils} limit
- * entity expansions (CVE-2018-11761).
+ * entity expansions (CVE-2018-11761) and do not load external
+ * entities or DTDs (CVE-2018-11796).
  */
 public class XMLReaderUtilsTest {
 
@@ -85,6 +90,13 @@ public class XMLReaderUtilsTest {
 
     private static final String NESTED_IN_CONTENT =
             XML_DECL + NESTED_ENTITIES + "<kaboom>&c;</kaboom>";
+
+    //if the parser tried to load either of these, parsing would fail
+    private static final String EXTERNAL_DTD =
+            "<!DOCTYPE kaboom SYSTEM \"file:///couldnt_possibly_exist\">";
+
+    private static final String EXTERNAL_PARAMETER_ENTITY =
+            "<!DOCTYPE kaboom [ <!ENTITY % xxe SYSTEM \"file:///couldnt_possibly_exist\"> %xxe; ]>";
 
     @After
     public void resetMaxEntityExpansions() {
@@ -174,6 +186,34 @@ public class XMLReaderUtilsTest {
         assertSAXLimit(BOMB_IN_CONTENT);
         assertDOMLimit(BOMB_IN_CONTENT);
         assertStAXLimit(BOMB_IN_CONTENT);
+    }
+
+    @Test(timeout = 20000)
+    public void testSAXParserDoesNotLoadExternalDTDs() throws Exception {
+        //plain handler: no OfflineContentHandler, no EntityResolver
+        for (String doctype : new String[]{EXTERNAL_DTD, EXTERNAL_PARAMETER_ENTITY}) {
+            XMLReaderUtils.getSAXParser().parse(
+                    stream(XML_DECL + doctype + "<kaboom>blah</kaboom>"), new DefaultHandler());
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void testSAXParserDoesNotResolveExternalEntities() throws Exception {
+        String secret = "tika-xxe-secret-contents";
+        Path secretFile = Files.createTempFile("tika-xxe-", ".txt");
+        try {
+            Files.write(secretFile, secret.getBytes(StandardCharsets.UTF_8));
+            String xml = XML_DECL +
+                    "<!DOCTYPE kaboom [ <!ENTITY xxe SYSTEM \"" + secretFile.toUri() + "\"> ]>" +
+                    "<kaboom>blah&xxe;</kaboom>";
+            //plain handler: no OfflineContentHandler, no EntityResolver
+            ToTextContentHandler handler = new ToTextContentHandler();
+            XMLReaderUtils.getSAXParser().parse(stream(xml), handler);
+            assertTrue(handler.toString().contains("blah"));
+            assertFalse("external entity was resolved", handler.toString().contains(secret));
+        } finally {
+            Files.delete(secretFile);
+        }
     }
 
     private static void assertSAXLimit(String xml) throws Exception {

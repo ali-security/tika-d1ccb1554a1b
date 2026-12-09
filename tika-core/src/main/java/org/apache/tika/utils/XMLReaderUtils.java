@@ -21,8 +21,6 @@ import org.apache.tika.exception.TikaException;
 import org.xml.sax.EntityResolver;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
-import org.xml.sax.SAXNotRecognizedException;
-import org.xml.sax.SAXNotSupportedException;
 import org.xml.sax.XMLReader;
 
 import javax.xml.XMLConstants;
@@ -130,7 +128,10 @@ public class XMLReaderUtils {
      * Make sure to wrap your handler in the {@link org.apache.tika.sax.OfflineContentHandler} to
      * prevent XML External Entity attacks
      * </p>
-
+     * <p>
+     * If you call reset() on the parser, make sure to replace the
+     * SecurityManager which will be cleared by xerces2 on reset().
+     * </p>
      *
      * @see #getSAXParserFactory()
      * @since Apache Tika 0.8
@@ -167,18 +168,11 @@ public class XMLReaderUtils {
         SAXParserFactory factory = SAXParserFactory.newInstance();
         factory.setNamespaceAware(true);
         factory.setValidating(false);
-        try {
-            factory.setFeature(
-                    XMLConstants.FEATURE_SECURE_PROCESSING, true);
-        } catch (ParserConfigurationException e) {
-        } catch (SAXNotSupportedException e) {
-        } catch (SAXNotRecognizedException e) {
-            // TIKA-271: Some XML parsers do not support the
-            // secure-processing feature, even though it's required by
-            // JAXP in Java 5. Ignoring the exception is fine here, as
-            // deployments without this feature are inherently vulnerable
-            // to XML denial-of-service attacks.
-        }
+        trySetSAXFeature(factory, XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        trySetSAXFeature(factory, "http://xml.org/sax/features/external-general-entities", false);
+        trySetSAXFeature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
+        trySetSAXFeature(factory, "http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        trySetSAXFeature(factory, "http://apache.org/xml/features/nonvalidating/load-dtd-grammar", false);
 
         return factory;
     }
@@ -250,6 +244,18 @@ public class XMLReaderUtils {
         factory.setXMLResolver(IGNORING_STAX_ENTITY_RESOLVER);
         trySetStaxSecurityManager(factory);
         return factory;
+    }
+
+    private static void trySetSAXFeature(SAXParserFactory saxParserFactory, String feature, boolean enabled) {
+        try {
+            saxParserFactory.setFeature(feature, enabled);
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "SAX Feature unsupported: " + feature, e);
+        } catch (AbstractMethodError ame) {
+            LOG.log(Level.WARNING, "Cannot set SAX feature because outdated XML parser in classpath: " + feature, ame);
+        }
     }
 
     private static void trySetSAXFeature(DocumentBuilderFactory documentBuilderFactory, String feature, boolean enabled) {
